@@ -14,6 +14,7 @@
 
 #include "imu_driver.h"
 #include "tiny_cl.h"
+#include "net_ota.h"
 
 static const char *TAG = "TINYML_MAIN";
 
@@ -139,19 +140,37 @@ static void adaptation_task(void *pvParameters)
     }
 }
 
-// 4. Serial Communication Task (Telemetry & Commands over UART0 USB)
+static void trigger_adaptation_label(int label_val)
+{
+    if (label_val >= 0 && label_val < NUM_CLASSES && s_adapt_sem != NULL) {
+        s_pending_label = label_val;
+        xSemaphoreGive(s_adapt_sem);
+    }
+}
+
+// 4. Serial & WebSocket Communication Task (Telemetry & Commands over UART0 USB + WS)
 static void serial_io_task(void *pvParameters)
 {
     uint8_t rx_buf[UART_BUF_SIZE];
+    char telem_buf[256];
     TinyCLStats stats;
 
     while (1) {
-        // Broadcast telemetry JSON every 200ms
+        // Broadcast telemetry JSON every ~200ms over both USB Serial and WebSocket
         tiny_cl_get_stats(&stats);
 
-        printf("{\"type\":\"telemetry\",\"count\":%lu,\"pred\":%d,\"conf\":%.3f,\"mag\":%.3f,\"sparsity\":%.2f,\"buffer\":%d,\"static_ram_kb\":33.6,\"latency_ms\":%.2f}\n",
-               (unsigned long)s_inference_counter, s_latest_pred, s_latest_conf, s_latest_mag,
-               stats.current_sparsity, stats.buffer_occupancy, s_last_latency_ms);
+        int n = snprintf(telem_buf, sizeof(telem_buf),
+                         "{\"type\":\"telemetry\",\"count\":%lu,\"pred\":%d,\"conf\":%.3f,"
+                         "\"mag\":%.3f,\"sparsity\":%.2f,\"buffer\":%d,"
+                         "\"static_ram_kb\":%.2f,\"latency_ms\":%.2f}",
+                         (unsigned long)s_inference_counter, s_latest_pred, s_latest_conf,
+                         s_latest_mag, stats.current_sparsity, stats.buffer_occupancy,
+                         (float)stats.total_sram_bytes / 1024.0f, s_last_latency_ms);
+
+        if (n > 0) {
+            printf("%s\n", telem_buf);
+            net_ota_send_telemetry(telem_buf, (size_t)n);
+        }
 
         // Read incoming commands over serial UART
         int len = uart_read_bytes(UART_PORT, rx_buf, UART_BUF_SIZE - 1, pdMS_TO_TICKS(50));
@@ -168,8 +187,7 @@ static void serial_io_task(void *pvParameters)
             }
 
             if (label_val >= 0) {
-                s_pending_label = label_val;
-                xSemaphoreGive(s_adapt_sem);
+                trigger_adaptation_label(label_val);
             }
         }
 
@@ -208,11 +226,17 @@ void app_main(void)
     uart_param_config(UART_PORT, &uart_config);
     uart_driver_install(UART_PORT, UART_BUF_SIZE * 2, 0, 0, NULL, 0);
 
+    // Initialize Wi-Fi, WebSocket client, auto-closing SoftAP fallback & OTA
+    net_ota_init(trigger_adaptation_label);
+
     // Create FreeRTOS Tasks using Static Allocation
     xTaskCreateStatic(imu_sampling_task, "imu_sampling", SAMPLING_STACK_SIZE, NULL, 5, s_sampling_stack, &s_sampling_task_cb);
     xTaskCreateStatic(inference_task, "inference", INFERENCE_STACK_SIZE, NULL, 4, s_inference_stack, &s_inference_task_cb);
     xTaskCreateStatic(adaptation_task, "adaptation", ADAPTATION_STACK_SIZE, NULL, 3, s_adaptation_stack, &s_adaptation_task_cb);
     xTaskCreateStatic(serial_io_task, "serial_io", SERIAL_STACK_SIZE, NULL, 2, s_serial_stack, &s_serial_task_cb);
+
+    // Confirm OTA image boot succeeded (cancels bootloader rollback)
+    net_ota_mark_app_valid();
 
     ESP_LOGI(TAG, "All static FreeRTOS tasks started successfully!");
 }
