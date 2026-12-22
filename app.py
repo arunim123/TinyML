@@ -45,6 +45,11 @@ try:
 except ImportError:
     serial_bridge = None
 
+try:
+    import ws_bridge
+except ImportError:
+    ws_bridge = None
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'tools'))
 try:
     from tools import memory_planner
@@ -899,6 +904,16 @@ div[data-testid="stInfo"] {
 # =====================================================================
 # Session State Initialization & Event Handling
 # =====================================================================
+@st.cache_resource
+def get_ws_bridge():
+    if ws_bridge is None:
+        return None
+    bridge = ws_bridge.ESP32WebSocketBridge(host="0.0.0.0", port=8765)
+    bridge.start()
+    return bridge
+
+ws_bridge_inst = get_ws_bridge()
+
 if 'serial_bridge' not in st.session_state and serial_bridge is not None:
     st.session_state.serial_bridge = serial_bridge.ESP32SerialBridge()
 
@@ -910,10 +925,25 @@ if 'vibration_history' not in st.session_state:
 if 'last_processed_count' not in st.session_state:
     st.session_state.last_processed_count = -1
 
-# Read bridge status
+# Read bridge statuses
 serial_connected = False
 if 'serial_bridge' in st.session_state and st.session_state.serial_bridge.ser and st.session_state.serial_bridge.ser.is_open:
     serial_connected = True
+
+ws_connected = ws_bridge_inst is not None and ws_bridge_inst.is_connected()
+
+def get_active_bridge():
+    mode = st.session_state.get("transport_mode", "Auto (WS / USB)")
+    if mode == "WebSocket (Wi-Fi)":
+        return ws_bridge_inst, ws_connected
+    if mode == "USB Serial":
+        return st.session_state.get("serial_bridge", None), serial_connected
+    # Auto: prefer WebSocket if connected, otherwise USB Serial
+    if ws_connected:
+        return ws_bridge_inst, True
+    if serial_connected:
+        return st.session_state.get("serial_bridge", None), True
+    return (ws_bridge_inst if ws_bridge_inst is not None else st.session_state.get("serial_bridge", None)), False
 
 # Define widget callback handlers
 def handle_connect_usb():
@@ -931,14 +961,20 @@ def handle_disconnect_usb():
     st.toast("Disconnected serial bridge", icon="🔌")
 
 def handle_normal_injection():
-    if 'serial_bridge' in st.session_state:
-        sent = st.session_state.serial_bridge.send_label(0)
-        st.toast("Transmitted label [0: Normal] over serial!" if sent else "Connection offline", icon="🟢")
+    bridge, is_conn = get_active_bridge()
+    if bridge is not None and is_conn:
+        sent = bridge.send_label(0)
+        st.toast("Transmitted label [0: Normal]!" if sent else "Connection offline", icon="🟢")
+    else:
+        st.toast("Connection offline", icon="❌")
 
 def handle_anomaly_injection():
-    if 'serial_bridge' in st.session_state:
-        sent = st.session_state.serial_bridge.send_label(1)
-        st.toast("Transmitted label [1: Anomaly] over serial!" if sent else "Connection offline", icon="🔴")
+    bridge, is_conn = get_active_bridge()
+    if bridge is not None and is_conn:
+        sent = bridge.send_label(1)
+        st.toast("Transmitted label [1: Anomaly]!" if sent else "Connection offline", icon="🔴")
+    else:
+        st.toast("Connection offline", icon="❌")
 
 # ---------------------------------------------------------------------
 # Sidebar Panel Layout (Overview Rail)
@@ -967,6 +1003,23 @@ with st.sidebar:
         label_visibility="collapsed"
     )
     
+    st.markdown("<div class='sidebar-section-title' style='margin-top: 1rem;'>Transport Bridge</div>", unsafe_allow_html=True)
+    st.selectbox(
+        "Transport Mode",
+        ["Auto (WS / USB)", "WebSocket (Wi-Fi)", "USB Serial"],
+        key="transport_mode",
+        label_visibility="collapsed",
+    )
+    if ws_bridge_inst is not None:
+        ws_badge_color = "#00FF9D" if ws_connected else "#FFC857"
+        ws_badge_text = "WS Connected" if ws_connected else "WS Listening"
+        st.markdown(
+            f"<div style='font-size:0.72rem; color:rgba(255,255,255,0.55); margin-top:0.25rem;'>"
+            f"<span style='color:{ws_badge_color};'>● {ws_badge_text}</span><br>"
+            f"<code style='font-size:0.68rem; color:#00E5FF;'>{ws_bridge_inst.get_ws_url()}</code></div>",
+            unsafe_allow_html=True,
+        )
+
     st.markdown("<div class='sidebar-section-title' style='margin-top: 1rem;'>Algorithm Pipeline</div>", unsafe_allow_html=True)
     sparse_engine_active = st.toggle("Sparse-Update & 4-bit Replay Engine", value=True)
 
@@ -974,13 +1027,14 @@ with st.sidebar:
 # ---------------------------------------------------------------------
 # Telemetry Stream Updates
 # ---------------------------------------------------------------------
-if serial_connected:
+active_bridge, active_connected = get_active_bridge()
+if active_connected and active_bridge is not None:
     queued_telemetry = []
-    if hasattr(st.session_state.serial_bridge, "get_all_queued_telemetry"):
-        queued_telemetry = st.session_state.serial_bridge.get_all_queued_telemetry()
+    if hasattr(active_bridge, "get_all_queued_telemetry"):
+        queued_telemetry = active_bridge.get_all_queued_telemetry()
 
     if not queued_telemetry:
-        latest = st.session_state.serial_bridge.get_latest_telemetry()
+        latest = active_bridge.get_latest_telemetry()
         if latest.get("count", 0) != st.session_state.get("last_processed_count", -1):
             queued_telemetry = [latest]
 
@@ -1071,8 +1125,8 @@ with ws_overview:
     if 'sram_kb' not in st.session_state:
         st.session_state.sram_kb = "Unavailable"
         
-    if serial_connected:
-        telem = st.session_state.serial_bridge.get_latest_telemetry()
+    if active_connected and active_bridge is not None:
+        telem = active_bridge.get_latest_telemetry()
         sram_val = telem.get("static_ram_kb", None)
         if sram_val is not None:
             st.session_state.sram_kb = round(float(sram_val), 2)
@@ -1259,8 +1313,8 @@ with ws_overview:
             "sdk_version": "Unavailable",
             "uptime": "Unavailable"
         }
-        if 'serial_bridge' in st.session_state:
-            conn_info = st.session_state.serial_bridge.get_connection_info()
+        if active_bridge is not None:
+            conn_info = active_bridge.get_connection_info()
 
         st.markdown("""
         <div style='font-size: 0.72rem; font-weight: 500; color: rgba(255, 255, 255, 0.3); letter-spacing: 0.15em; text-transform: uppercase; margin-bottom: 0.75rem;'>Hardware Profile</div>
@@ -1348,9 +1402,9 @@ with ws_overview:
             st.button("🔴 Anomaly", key="main_anomaly_btn", on_click=handle_anomaly_injection)
 
     # ── Telemetry Console ──────────────────────────────────────────────
-    # Collect raw logs from bridge
-    if 'serial_bridge' in st.session_state:
-        logs_list = list(st.session_state.serial_bridge.serial_logs)
+    # Collect raw logs from active bridge
+    if active_bridge is not None:
+        logs_list = list(active_bridge.serial_logs)
     else:
         logs_list = []
 
@@ -1400,9 +1454,9 @@ with ws_overview:
 
     with c_clear:
         if st.button("🗑", key="console_clear_btn", help="Clear console logs", use_container_width=True):
-            if 'serial_bridge' in st.session_state:
-                with st.session_state.serial_bridge.lock:
-                    st.session_state.serial_bridge.serial_logs = []
+            if active_bridge is not None:
+                with active_bridge.lock:
+                    active_bridge.serial_logs = []
             st.session_state.console_paused = False
             st.session_state.pop("console_frozen_logs", None)
             st.toast("Console cleared", icon="🧹")
@@ -1890,6 +1944,57 @@ with ws_runtime:
 # WORKSPACE 5: DEPLOYMENT
 # ---------------------------------------------------------------------
 with ws_deploy:
+    st.markdown(
+        "<div style='font-size: 0.72rem; font-weight: 500; color: rgba(255, 255, 255, 0.3); "
+        "letter-spacing: 0.15em; text-transform: uppercase; margin-bottom: 0.75rem;'>"
+        "Over-The-Air (OTA) Firmware Update</div>",
+        unsafe_allow_html=True,
+    )
+
+    if ws_bridge_inst is not None:
+        ota_info = ws_bridge_inst.get_ota_status()
+        ws_info = ws_bridge_inst.get_connection_info()
+        ota_col1, ota_col2 = st.columns([1.4, 1.0])
+
+        with ota_col1:
+            uploaded_fw = st.file_uploader(
+                "Upload compiled ESP32 firmware (.bin, e.g. build/tinyml_esp32.bin)",
+                type=["bin"],
+                key="ota_bin_uploader",
+            )
+            if st.button(
+                "Push OTA Update to ESP32",
+                key="ota_push_btn",
+                disabled=(uploaded_fw is None or not ws_connected),
+            ):
+                ok, msg = ws_bridge_inst.stage_and_trigger_ota(uploaded_fw.getvalue(), uploaded_fw.name)
+                st.toast(msg, icon="🚀" if ok else "❌")
+
+            if ota_info["status"] != "idle":
+                st.progress(min(max(ota_info["progress"], 0), 100) / 100.0)
+                st.caption(f"OTA Status: **{ota_info['status'].upper()}** ({ota_info['progress']}%) — {ota_info['detail']}")
+
+        with ota_col2:
+            st.markdown(
+                f"""
+                <div class="workspace-panel" style="margin-bottom: 1rem;">
+                    <div style="font-size:0.75rem; color:#00E5FF; font-weight:600; margin-bottom:0.5rem;">
+                        WebSocket &amp; SoftAP Endpoint Info
+                    </div>
+                    <div style="font-size:0.74rem; color:rgba(255,255,255,0.7); line-height:1.7;">
+                        <b>Dashboard WS URL:</b> <code>{ws_bridge_inst.get_ws_url()}</code><br>
+                        <b>OTA Download URL:</b> <code>{ws_bridge_inst.get_ota_url()}</code><br>
+                        <b>ESP32 WS Status:</b> {'Connected (' + ws_info['port'] + ')' if ws_connected else 'Waiting for ESP32...'}<br>
+                        <b>Running Partition:</b> <code>{ws_info['build_version']}</code><br>
+                        <b>SoftAP Fallback:</b> <code>TinyML-ESP32-Setup</code> &rarr; <code>http://192.168.4.1</code>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+    else:
+        st.warning("WebSocket/OTA bridge unavailable (install starlette + uvicorn).")
+
     config_h_content = "// Generated model_config.h\n#define SEQ_LEN 100\n#define LATENT_DIM 400\n#define BUFFER_CAPACITY 50"
     if os.path.exists("main/model_config.h"):
         with open("main/model_config.h", "r", encoding="utf-8", errors="replace") as f:

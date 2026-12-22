@@ -1,49 +1,43 @@
-menu "Example Configuration"
+menu "TinyML Wi-Fi, WebSocket & OTA Configuration"
 
-    orsource "$IDF_PATH/examples/common_components/env_caps/$IDF_TARGET/Kconfig.env_caps"
-
-    choice BLINK_LED
-        prompt "Blink LED type"
-        default BLINK_LED_GPIO
+    config TINYML_WIFI_SSID
+        string "Default Wi-Fi SSID"
+        default ""
         help
-            Select the LED type. A normal level controlled LED or an addressable LED strip.
-            The default selection is based on the Espressif DevKit boards.
-            You can change the default selection according to your board.
+            Default Wi-Fi SSID to connect to in STA mode. Can be overridden
+            at runtime via the SoftAP setup portal (saved to NVS).
 
-        config BLINK_LED_GPIO
-            bool "GPIO"
-        config BLINK_LED_STRIP
-            bool "LED strip"
-    endchoice
-
-    choice BLINK_LED_STRIP_BACKEND
-        depends on BLINK_LED_STRIP
-        prompt "LED strip backend peripheral"
-        default BLINK_LED_STRIP_BACKEND_RMT if SOC_RMT_SUPPORTED
-        default BLINK_LED_STRIP_BACKEND_SPI
+    config TINYML_WIFI_PASSWORD
+        string "Default Wi-Fi Password"
+        default ""
         help
-            Select the backend peripheral to drive the LED strip.
+            Default Wi-Fi password for STA mode.
 
-        config BLINK_LED_STRIP_BACKEND_RMT
-            depends on SOC_RMT_SUPPORTED
-            bool "RMT"
-        config BLINK_LED_STRIP_BACKEND_SPI
-            bool "SPI"
-    endchoice
-
-    config BLINK_GPIO
-        int "Blink GPIO number"
-        range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
-        default 8
+    config TINYML_DASHBOARD_WS_URL
+        string "Default Dashboard WebSocket URL"
+        default "ws://192.168.1.100:8765/ws"
         help
-            GPIO number (IOxx) to blink on and off the LED.
-            Some GPIOs are used for other purposes (flash connections, etc.) and cannot be used to blink.
+            WebSocket URL of the Streamlit dashboard (ws://<PC_IP>:8765/ws).
+            Can be overridden at runtime via the SoftAP setup portal.
 
-    config BLINK_PERIOD
-        int "Blink period in ms"
-        range 10 3600000
-        default 1000
+    config TINYML_SOFTAP_SSID
+        string "Fallback SoftAP SSID"
+        default "TinyML-ESP32-Setup"
         help
-            Define the blinking period in milliseconds.
+            SSID broadcast when the ESP32 cannot reach Wi-Fi or the dashboard.
+
+    config TINYML_SOFTAP_PASSWORD
+        string "Fallback SoftAP Password"
+        default "tinyml1234"
+        help
+            WPA2 password for the fallback SoftAP (minimum 8 characters, or empty for open).
+
+    config TINYML_FALLBACK_TIMEOUT_SEC
+        int "SoftAP Fallback Timeout (seconds)"
+        range 5 120
+        default 15
+        help
+            Seconds without an active WebSocket connection before opening the
+            fallback SoftAP provisioning portal.
 
 endmenu
